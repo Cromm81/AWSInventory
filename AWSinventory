@@ -87,13 +87,35 @@ def clean_ip(value):
     return re.split(r'[,\s;]+', s)[0]
 
 
+def merge_duplicate_columns(df, label=''):
+    """
+    FIX: column names that only differ by case/whitespace (e.g. tag keys 'Owner' and
+    'owner ') become identical after lower()/strip(). Duplicate names make df[col]
+    return a DataFrame instead of a Series and break everything downstream.
+    Merge them into one column, keeping the first non-blank value per row.
+    """
+    if not df.columns.duplicated().any():
+        return df
+    dupes = sorted(set(df.columns[df.columns.duplicated()]))
+    log(f"[WARN] {label}merged duplicate columns: {dupes}")
+    out = {}
+    for col in dict.fromkeys(df.columns):  # unique names, original order
+        block = df.loc[:, df.columns == col]
+        if block.shape[1] == 1:
+            out[col] = block.iloc[:, 0]
+        else:
+            block = block.replace('', pd.NA)
+            out[col] = block.bfill(axis=1).iloc[:, 0]
+    return pd.DataFrame(out, index=df.index)
+
+
 def make_excel_safe(df):
     """
     FIX: openpyxl crashes on lists/dicts (e.g. WorkSpaces 'modificationstates')
     and on timezone-aware datetimes (boto3 returns tz-aware timestamps).
     Convert those to plain strings / naive datetimes before export.
     """
-    df = df.copy()
+    df = merge_duplicate_columns(df.copy())
     for col in df.columns:
         if isinstance(df[col].dtype, pd.DatetimeTZDtype):
             df[col] = df[col].dt.tz_localize(None)
@@ -155,6 +177,8 @@ def pull_workspaces():
         flattened_rows.append(flat)
 
     ws_df = pd.DataFrame(flattened_rows)
+    ws_df.columns = [str(c).strip().lower() for c in ws_df.columns]
+    ws_df = merge_duplicate_columns(ws_df, 'WorkSpaces: ')
 
     # FIX: guarantee the columns the merge/target logic depends on always exist,
     # even if AWS returned 0 workspaces or a field was absent on every record
@@ -270,6 +294,9 @@ def load_sources():
 
     rsa_df.columns = [str(col).strip().lower() for col in rsa_df.columns]
     qualys_raw.columns = [str(col).strip().lower() for col in qualys_raw.columns]
+
+    rsa_df = merge_duplicate_columns(rsa_df, 'RSA: ')
+    qualys_raw = merge_duplicate_columns(qualys_raw, 'Qualys: ')
 
     rsa_df.rename(columns={'user id': 'username'}, inplace=True)
     if 'username' not in rsa_df.columns:

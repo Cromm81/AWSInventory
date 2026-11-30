@@ -1,1 +1,17 @@
 
+[OK] Retrieved 270 workspaces from AWS.
+[FATAL] Script terminated with error: 'DataFrame' object has no attribute 'dtype'
+Traceback (most recent call last):
+  File "d:\Users\jboa\Documents\Code\AWSQualysInventoryCheck.py", line 558, in <module>
+    ws_df = pull_workspaces()
+  File "d:\Users\jboa\Documents\Code\AWSQualysInventoryCheck.py", line 177, in pull_workspaces
+    make_excel_safe(ws_df).to_csv(ws_file, index=False)
+    ~~~~~~~~~~~~~~~^^^^^^^
+  File "d:\Users\jboa\Documents\Code\AWSQualysInventoryCheck.py", line 98, in make_excel_safe
+    if isinstance(df[col].dtype, pd.DatetimeTZDtype):
+                  ^^^^^^^^^^^^^
+  File "D:\Users\jboa\AppData\Local\Programs\Python\Python313\Lib\site-packages\pandas\core\generic.py", line 6299, in __getattr__
+    return object.__getattribute__(self, name)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AttributeError: 'DataFrame' object has no attribute 'dtype'. Did you mean: 'dtypes'?
+PS D:\Users\jboa\Documents\Code> 

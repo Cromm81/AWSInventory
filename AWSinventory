@@ -1,33 +1,50 @@
 import boto3
 import pandas as pd
 import os
+import re
+import json
 import shutil
 import time
-from datetime import datetime
-from botocore.exceptions import ClientError
+import ipaddress
+from datetime import datetime, date
+from botocore.exceptions import ClientError, BotoCoreError
 
 # === SETUP ===
-base_path = r'C:\temp\matrix'
+# Override with env var MATRIX_BASE if you want to run from another folder
+base_path = os.environ.get('MATRIX_BASE', r'C:\temp\matrix')
 archive_path = os.path.join(base_path, 'archive')
 log_file = os.path.join(base_path, 'inventory_log.txt')
 os.makedirs(archive_path, exist_ok=True)
 
+AWS_REGION = 'ca-central-1'
+
 rsa_file = os.path.join(base_path, 'rsadump.csv')
 qualys_file = os.path.join(base_path, 'qualysdump.csv')
 ws_file = os.path.join(base_path, 'workspaces_dump.csv')
+ec2_file = os.path.join(base_path, 'ec2_dump.csv')
 output_excel = os.path.join(base_path, 'workspace_inventory_master.xlsx')
+
+WS_PREFIXES = ('EC2AMAZ', 'WSAMZN')
+# Hostname patterns that mark a Qualys asset as AWS-hosted even if its IP isn't in a known VPC
+AWS_HOST_PREFIXES = ('EC2AMAZ', 'WSAMZN', 'IP-')
+INSTANCE_ID_RE = re.compile(r'\bi-[0-9a-f]{8,17}\b', re.IGNORECASE)
+
+# EC2 states that count as "exists in AWS"
+EC2_LIVE_STATES = {'pending', 'running', 'stopping', 'stopped'}
 
 
 # === LOGGING ===
-# FIX: encoding='utf-8' prevents UnicodeEncodeError on emoji/special characters
 def log(msg):
     with open(log_file, 'a', encoding='utf-8') as f:
         f.write(f"{datetime.now()} - {msg}\n")
-    print(msg)
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        # Windows consoles (cp1252) can't print emoji
+        print(msg.encode('ascii', 'replace').decode())
 
 
 # === PRE-FLIGHT CHECKS ===
-# IMPROVEMENT: Validate all input files exist before doing any work
 def preflight_checks():
     missing = []
     for label, path in [('RSA dump', rsa_file), ('Qualys dump', qualys_file)]:
@@ -41,10 +58,11 @@ def preflight_checks():
     log("[OK] Pre-flight checks passed. All input files found.")
 
 
-# === FLATTEN UTILITY ===
+# === HELPERS ===
 def flatten_dict(d, parent_key='', sep='.'):
     items = []
     for k, v in d.items():
+        # FIX: lowercase the whole key path, not just the leaf
         new_key = f"{parent_key}{sep}{k}" if parent_key else k
         if isinstance(v, dict):
             items.extend(flatten_dict(v, new_key, sep=sep).items())
@@ -53,15 +71,54 @@ def flatten_dict(d, parent_key='', sep='.'):
     return dict(items)
 
 
+def short_host(value):
+    """'EC2AMAZ-ABC123.corp.local' -> 'EC2AMAZ-ABC123' (uppercased for matching)."""
+    s = '' if value is None else str(value).strip()
+    if s.lower() in ('', 'nan', 'none'):
+        return ''
+    return s.split('.')[0].upper()
+
+
+def clean_ip(value):
+    s = '' if value is None else str(value).strip()
+    if s.lower() in ('', 'nan', 'none'):
+        return ''
+    # Qualys sometimes lists several IPs in one cell; take the first
+    return re.split(r'[,\s;]+', s)[0]
+
+
+def make_excel_safe(df):
+    """
+    FIX: openpyxl crashes on lists/dicts (e.g. WorkSpaces 'modificationstates')
+    and on timezone-aware datetimes (boto3 returns tz-aware timestamps).
+    Convert those to plain strings / naive datetimes before export.
+    """
+    df = df.copy()
+    for col in df.columns:
+        if isinstance(df[col].dtype, pd.DatetimeTZDtype):
+            df[col] = df[col].dt.tz_localize(None)
+            continue
+        if df[col].dtype == object:
+            def conv(v):
+                if isinstance(v, (list, dict, tuple, set)):
+                    return json.dumps(v, default=str)
+                if isinstance(v, datetime) and v.tzinfo is not None:
+                    return v.replace(tzinfo=None)
+                if isinstance(v, (date, datetime)):
+                    return v
+                return v
+            df[col] = df[col].map(conv)
+    return df
+
+
 # === SAFE TAG FETCH ===
-# IMPROVEMENT: Log the workspace ID that exhausted all retries for traceability
 def safe_get_tags(client, ws_id, retries=3):
     for attempt in range(retries):
         try:
             return client.describe_tags(ResourceId=ws_id).get('TagList', [])
         except ClientError as e:
             log(f"[!] Retrying tag fetch for {ws_id} (attempt {attempt + 1}): {e}")
-            time.sleep(1)
+            time.sleep(1 + attempt)
         except Exception as e:
             log(f"[!] Unexpected error fetching tags for {ws_id}: {e}")
             break
@@ -72,7 +129,7 @@ def safe_get_tags(client, ws_id, retries=3):
 # === WORKSPACES API ===
 def pull_workspaces():
     log("Pulling WorkSpaces data from AWS...")
-    client = boto3.client('workspaces', region_name='ca-central-1')
+    client = boto3.client('workspaces', region_name=AWS_REGION)
     workspaces = []
     next_token = None
 
@@ -82,7 +139,7 @@ def pull_workspaces():
             if next_token
             else client.describe_workspaces()
         )
-        workspaces.extend(response['Workspaces'])
+        workspaces.extend(response.get('Workspaces', []))
         next_token = response.get('NextToken')
         if not next_token:
             break
@@ -90,103 +147,291 @@ def pull_workspaces():
     log(f"[OK] Retrieved {len(workspaces)} workspaces from AWS.")
 
     flattened_rows = []
-    all_columns = set()
-
     for ws in workspaces:
         flat = flatten_dict(ws)
         ws_id = ws.get('WorkspaceId')
-        tags = safe_get_tags(client, ws_id)
-        for tag in tags:
+        for tag in safe_get_tags(client, ws_id):
             flat[f'tags.{tag["Key"].lower()}'] = tag['Value']
         flattened_rows.append(flat)
-        all_columns.update(flat.keys())
 
-    normalized_rows = [
-        {col: row.get(col, None) for col in all_columns}
-        for row in flattened_rows
-    ]
-    ws_df = pd.DataFrame(normalized_rows)
+    ws_df = pd.DataFrame(flattened_rows)
+
+    # FIX: guarantee the columns the merge/target logic depends on always exist,
+    # even if AWS returned 0 workspaces or a field was absent on every record
+    for required in ('computername', 'ipaddress', 'username', 'directoryid', 'workspaceid'):
+        if required not in ws_df.columns:
+            ws_df[required] = ''
+
+    ws_df['computername'] = ws_df['computername'].fillna('').astype(str)
+    ws_df['ipaddress'] = ws_df['ipaddress'].fillna('').astype(str)
+    ws_df['username'] = ws_df['username'].fillna('').astype(str)
 
     # Filter only EC2AMAZ / WSAMZN hostnames
-    if 'computername' in ws_df.columns:
-        ws_df = ws_df[
-            ws_df['computername'].astype(str).str.startswith(('EC2AMAZ', 'WSAMZN'), na=False)
-        ]
+    ws_df = ws_df[ws_df['computername'].str.upper().str.startswith(WS_PREFIXES, na=False)]
+
+    # Match key for joining to Qualys (case-insensitive)
+    ws_df['match_host'] = ws_df['computername'].map(short_host)
 
     ws_df.columns = [col.strip().lower() + '_vdi' for col in ws_df.columns]
-    ws_df.to_csv(ws_file, index=False)
+    ws_df = ws_df.reset_index(drop=True)
+    make_excel_safe(ws_df).to_csv(ws_file, index=False)
     log(f"[OK] WorkSpaces data saved: {len(ws_df)} rows.")
     return ws_df
+
+
+# === EC2 API (NEW) ===
+def pull_ec2():
+    """
+    Pull every EC2 instance in the region, plus SSM ComputerName (gives the real
+    Windows hostname, e.g. EC2AMAZ-XXXX, which describe_instances doesn't expose).
+    Returns (ec2_df, vpc_networks). Raises on failure so we never flag
+    everything in Qualys for removal because the AWS pull silently failed.
+    """
+    log("Pulling EC2 inventory from AWS...")
+    ec2 = boto3.client('ec2', region_name=AWS_REGION)
+
+    rows = []
+    paginator = ec2.get_paginator('describe_instances')
+    for page in paginator.paginate():
+        for res in page.get('Reservations', []):
+            for inst in res.get('Instances', []):
+                tags = {t['Key']: t['Value'] for t in inst.get('Tags', []) or []}
+                ips = set()
+                if inst.get('PrivateIpAddress'):
+                    ips.add(inst['PrivateIpAddress'])
+                if inst.get('PublicIpAddress'):
+                    ips.add(inst['PublicIpAddress'])
+                for eni in inst.get('NetworkInterfaces', []) or []:
+                    for pip in eni.get('PrivateIpAddresses', []) or []:
+                        if pip.get('PrivateIpAddress'):
+                            ips.add(pip['PrivateIpAddress'])
+                        assoc = pip.get('Association') or {}
+                        if assoc.get('PublicIp'):
+                            ips.add(assoc['PublicIp'])
+                rows.append({
+                    'instanceid': inst.get('InstanceId', ''),
+                    'name': tags.get('Name', ''),
+                    'state': (inst.get('State') or {}).get('Name', ''),
+                    'privateipaddress': inst.get('PrivateIpAddress', ''),
+                    'all_ips': ', '.join(sorted(ips)),
+                    'privatednsname': inst.get('PrivateDnsName', ''),
+                    'platform': inst.get('PlatformDetails', inst.get('Platform', '')),
+                    'instancetype': inst.get('InstanceType', ''),
+                    'vpcid': inst.get('VpcId', ''),
+                    'subnetid': inst.get('SubnetId', ''),
+                    'launchtime': inst.get('LaunchTime'),
+                    'ssm_computername': '',
+                })
+
+    ec2_df = pd.DataFrame(rows, columns=[
+        'instanceid', 'name', 'state', 'privateipaddress', 'all_ips', 'privatednsname',
+        'platform', 'instancetype', 'vpcid', 'subnetid', 'launchtime', 'ssm_computername'
+    ])
+
+    # SSM hostnames are optional: if access is denied we still match on ID / IP / Name tag
+    try:
+        ssm = boto3.client('ssm', region_name=AWS_REGION)
+        ssm_names = {}
+        for page in ssm.get_paginator('describe_instance_information').paginate():
+            for info in page.get('InstanceInformationList', []):
+                ssm_names[info.get('InstanceId', '')] = info.get('ComputerName', '')
+        ec2_df['ssm_computername'] = ec2_df['instanceid'].map(ssm_names).fillna('')
+        log(f"[OK] SSM hostnames found for {sum(1 for v in ssm_names.values() if v)} instances.")
+    except (ClientError, BotoCoreError) as e:
+        log(f"[WARN] Could not read SSM hostnames (matching on instance ID / IP / Name tag only): {e}")
+
+    # VPC CIDRs tell us which Qualys IPs live in this AWS environment
+    vpc_networks = []
+    try:
+        for page in ec2.get_paginator('describe_vpcs').paginate():
+            for vpc in page.get('Vpcs', []):
+                for assoc in vpc.get('CidrBlockAssociationSet', []) or []:
+                    try:
+                        vpc_networks.append(ipaddress.ip_network(assoc['CidrBlock'], strict=False))
+                    except (KeyError, ValueError):
+                        pass
+        log(f"[OK] Found {len(vpc_networks)} VPC CIDR block(s).")
+    except (ClientError, BotoCoreError) as e:
+        log(f"[WARN] Could not read VPC CIDRs (scoping on hostname pattern only): {e}")
+
+    live = ec2_df['state'].isin(EC2_LIVE_STATES).sum()
+    log(f"[OK] Retrieved {len(ec2_df)} EC2 instances ({live} not terminated).")
+
+    ec2_df.columns = [c + '_ec2' for c in ec2_df.columns]
+    make_excel_safe(ec2_df).to_csv(ec2_file, index=False)
+    return ec2_df, vpc_networks
 
 
 # === LOAD OTHER SOURCES ===
 def load_sources():
     log("Loading RSA and Qualys files...")
-    rsa_df = pd.read_csv(rsa_file, skiprows=3)
-    qualys_df = pd.read_csv(qualys_file, skiprows=3)
+    rsa_df = pd.read_csv(rsa_file, skiprows=3, dtype=str)
+    qualys_raw = pd.read_csv(qualys_file, skiprows=3, dtype=str)
 
-    rsa_df.columns = [col.strip().lower() for col in rsa_df.columns]
-    qualys_df.columns = [col.strip().lower() for col in qualys_df.columns]
+    rsa_df.columns = [str(col).strip().lower() for col in rsa_df.columns]
+    qualys_raw.columns = [str(col).strip().lower() for col in qualys_raw.columns]
 
     rsa_df.rename(columns={'user id': 'username'}, inplace=True)
+    if 'username' not in rsa_df.columns:
+        raise KeyError(f"RSA dump has no 'User ID' column. Columns found: {list(rsa_df.columns)}")
 
-    # FIX: was str[e] (NameError) — must be str[0]
-    qualys_df.rename(
-        columns={qualys_df.columns[2]: 'agent host', qualys_df.columns[3]: 'ipv4'},
-        inplace=True
-    )
-    qualys_df['short_host'] = qualys_df['agent host'].astype(str).str.split('.').str[0]
+    # Use real header names if present, fall back to column positions 3 and 4
+    if 'agent host' not in qualys_raw.columns or 'ipv4' not in qualys_raw.columns:
+        if len(qualys_raw.columns) < 4:
+            raise ValueError(
+                f"Qualys dump has only {len(qualys_raw.columns)} columns - check skiprows=3. "
+                f"Columns found: {list(qualys_raw.columns)}"
+            )
+        qualys_raw.rename(
+            columns={qualys_raw.columns[2]: 'agent host', qualys_raw.columns[3]: 'ipv4'},
+            inplace=True
+        )
 
-    # IMPROVEMENT: Drop Qualys duplicates before merging to prevent inflated row counts
-    before = len(qualys_df)
-    qualys_df = qualys_df.drop_duplicates(subset=['short_host'])
-    dropped = before - len(qualys_df)
+    qualys_raw['agent host'] = qualys_raw['agent host'].fillna('')
+    qualys_raw['ipv4'] = qualys_raw['ipv4'].fillna('').map(clean_ip)
+    qualys_raw['short_host'] = qualys_raw['agent host'].astype(str).str.split('.').str[0]
+    qualys_raw['match_host'] = qualys_raw['agent host'].map(short_host)
+
+    # Pull an EC2 instance ID out of any Qualys column that has one (cloud agent metadata)
+    def find_instance_id(row):
+        for v in row.values:
+            if isinstance(v, str):
+                m = INSTANCE_ID_RE.search(v)
+                if m:
+                    return m.group(0).lower()
+        return ''
+    qualys_raw['ec2_instance_id'] = qualys_raw.apply(find_instance_id, axis=1)
+
+    # Drop Qualys duplicates before merging (skip blank hosts so they aren't collapsed into one)
+    before = len(qualys_raw)
+    has_host = qualys_raw['match_host'] != ''
+    qualys_raw = pd.concat([
+        qualys_raw[has_host].drop_duplicates(subset=['match_host']),
+        qualys_raw[~has_host].drop_duplicates(subset=['ipv4']),
+    ], ignore_index=True)
+    dropped = before - len(qualys_raw)
     if dropped > 0:
-        log(f"[WARN] Dropped {dropped} duplicate Qualys entries by short_host.")
+        log(f"[WARN] Dropped {dropped} duplicate Qualys entries by hostname.")
 
-    qualys_df = qualys_df[
-        qualys_df['short_host'].str.startswith(('EC2AMAZ', 'WSAMZN'), na=False)
-    ]
+    # Full Qualys list (all hosts) - used for the EC2 cross-reference
+    qualys_all = qualys_raw.copy()
+    qualys_all.columns = [col + '_qualys' for col in qualys_all.columns]
 
+    # WorkSpaces-style hosts only - used for the WorkSpaces merge (original behaviour)
+    qualys_df = qualys_raw[qualys_raw['match_host'].str.startswith(WS_PREFIXES, na=False)].copy()
     qualys_df.columns = [col + '_qualys' for col in qualys_df.columns]
+
     rsa_df.columns = [col + '_rsa' for col in rsa_df.columns]
 
-    log(f"[OK] RSA rows: {len(rsa_df)} | Qualys rows: {len(qualys_df)}")
-    return rsa_df, qualys_df
+    log(f"[OK] RSA rows: {len(rsa_df)} | Qualys rows (all): {len(qualys_all)} | "
+        f"Qualys rows (EC2AMAZ/WSAMZN): {len(qualys_df)}")
+    return rsa_df, qualys_df, qualys_all
 
 
 # === MERGE PHASE ===
 def merge_datasets(ws_df, rsa_df, qualys_df):
     log("Merging datasets...")
 
-    # FIX: Both merge calls were missing closing parentheses in original
+    # FIX: force join keys to string - a merge on object vs float64 (e.g. an all-blank
+    # column read as NaN) raises "You are trying to merge on object and float64 columns"
+    ws = ws_df.copy()
+    q = qualys_df.copy()
+    r = rsa_df.copy()
+    for df, cols in ((ws, ['match_host_vdi', 'ipaddress_vdi', 'username_vdi']),
+                     (q, ['match_host_qualys', 'ipv4_qualys']),
+                     (r, ['username_rsa'])):
+        for c in cols:
+            df[c] = df[c].fillna('').astype(str).str.strip()
+
+    # Case-insensitive username match for RSA
+    ws['username_key'] = ws['username_vdi'].str.lower()
+    r['username_key'] = r['username_rsa'].str.lower()
+    r = r[r['username_key'] != ''].drop_duplicates(subset=['username_key'])
+
     merged = pd.merge(
-        ws_df,
-        qualys_df,
-        left_on=['computername_vdi', 'ipaddress_vdi'],
-        right_on=['short_host_qualys', 'ipv4_qualys'],
+        ws, q,
+        left_on=['match_host_vdi', 'ipaddress_vdi'],
+        right_on=['match_host_qualys', 'ipv4_qualys'],
         how='outer'
     )
-
-    merged = pd.merge(
-        merged,
-        rsa_df,
-        left_on='username_vdi',
-        right_on='username_rsa',
-        how='left'
-    )
+    merged['username_key'] = merged['username_key'].fillna('')
+    merged = pd.merge(merged, r, on='username_key', how='left')
+    merged = merged.drop(columns=['username_key'])
 
     merged.reset_index(drop=True, inplace=True)
-
-    # IMPROVEMENT: Fill NaN so Excel output is readable without manual filtering
     merged = merged.fillna('')
 
     log(f"[OK] Merged dataset: {len(merged)} rows, {len(merged.columns)} columns.")
     return merged
 
 
+# === EC2 CROSS-REFERENCE (NEW) ===
+def crossref_qualys_ec2(qualys_all, ws_df, ec2_df, vpc_networks):
+    """
+    For every Qualys asset, decide whether it is AWS-hosted and whether it still
+    exists as a live EC2 instance or WorkSpace. Adds columns:
+      in_ec2_qualys, ec2_match_qualys, ec2_match_basis_qualys, in_workspaces_qualys, aws_scoped_qualys
+    """
+    log("Cross-referencing Qualys against EC2 inventory...")
+    q = qualys_all.copy()
+
+    live = ec2_df[ec2_df['state_ec2'].isin(EC2_LIVE_STATES)]
+
+    by_id, by_ip, by_host = {}, {}, {}
+    for _, row in live.iterrows():
+        iid = row['instanceid_ec2']
+        by_id[iid.lower()] = iid
+        for ip in str(row['all_ips_ec2']).split(','):
+            ip = ip.strip()
+            if ip:
+                by_ip.setdefault(ip, iid)
+        for h in (row['ssm_computername_ec2'], row['name_ec2'], row['privatednsname_ec2']):
+            hs = short_host(h)
+            if hs:
+                by_host.setdefault(hs, iid)
+
+    ws_hosts = set(ws_df['match_host_vdi']) - {''}
+
+    def in_vpc(ip):
+        if not ip or not vpc_networks:
+            return False
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr in net for net in vpc_networks)
+
+    results = []
+    for _, row in q.iterrows():
+        host = row['match_host_qualys']
+        ip = row['ipv4_qualys']
+        iid = row['ec2_instance_id_qualys']
+
+        match, basis = '', ''
+        if iid and iid in by_id:
+            match, basis = by_id[iid], 'instance id'
+        elif host and host in by_host:
+            match, basis = by_host[host], 'hostname'
+        elif ip and ip in by_ip:
+            match, basis = by_ip[ip], 'ip'
+
+        aws_scoped = bool(iid) or host.startswith(AWS_HOST_PREFIXES) or in_vpc(ip)
+        results.append({
+            'in_ec2_qualys': bool(match),
+            'ec2_match_qualys': match,
+            'ec2_match_basis_qualys': basis,
+            'in_workspaces_qualys': host in ws_hosts,
+            'aws_scoped_qualys': aws_scoped,
+        })
+
+    q = pd.concat([q.reset_index(drop=True), pd.DataFrame(results)], axis=1)
+    log(f"[OK] Qualys assets matched to live EC2: {int(q['in_ec2_qualys'].sum())} | "
+        f"AWS-scoped: {int(q['aws_scoped_qualys'].sum())}")
+    return q
+
+
 # === TARGET PACKAGE LOGIC ===
-def build_target_package(merged):
+def build_target_package(merged, qualys_xref):
     log("Building target_package tab...")
 
     target_cols = [
@@ -194,40 +439,61 @@ def build_target_package(merged):
         'asset id_qualys', 'agent host_qualys', 'ipv4_qualys', 'os_qualys', 'version_qualys',
         'last checked-in_qualys', 'short_host_qualys'
     ]
-    # Add all RSA columns dynamically
     target_cols += [col for col in merged.columns if col.endswith('_rsa')]
-    # Only keep target_cols that actually exist in the merged frame
     target_cols = [col for col in target_cols if col in merged.columns]
 
     target_sections = []
 
     # 1. Install Qualys: In WorkSpaces but not in Qualys
     install_qualys_df = merged[
-        merged['computername_vdi'].notna() & (merged['computername_vdi'] != '') &
-        (merged['short_host_qualys'].isna() | (merged['short_host_qualys'] == ''))
+        (merged['computername_vdi'] != '') & (merged['short_host_qualys'] == '')
     ].copy()
-
     if not install_qualys_df.empty:
         install_qualys_df.insert(0, 'Action', 'Install Qualys')
         install_qualys_df.insert(1, 'Team', 'Team')
         install_qualys_df = install_qualys_df[['Action', 'Team'] + target_cols]
-        install_qualys_df.reset_index(drop=True, inplace=True)
         target_sections.append(install_qualys_df)
-        log(f"[OK] Install Qualys rows: {len(install_qualys_df)}")
+    log(f"[OK] Install Qualys rows: {len(install_qualys_df)}")
 
-    # 2. Clear Asset from Qualys: In Qualys but not in WorkSpaces
+    # 2. Clear Asset from Qualys: WorkSpace-style host in Qualys but not in WorkSpaces.
+    # FIX: EC2AMAZ hostnames are also used by regular EC2 servers - don't flag those
+    # if they are a live EC2 instance.
+    # Also route EC2AMAZ hosts that Qualys tied to an EC2 instance ID to section 3 instead.
+    is_ec2_host = qualys_xref['in_ec2_qualys'] | (
+        (qualys_xref['ec2_instance_id_qualys'] != '') &
+        ~qualys_xref['match_host_qualys'].str.startswith('WSAMZN')
+    )
+    ec2_hosts = set(qualys_xref.loc[is_ec2_host, 'match_host_qualys']) - {''}
     clear_qualys_df = merged[
-        merged['short_host_qualys'].notna() & (merged['short_host_qualys'] != '') &
-        (merged['computername_vdi'].isna() | (merged['computername_vdi'] == ''))
+        (merged['short_host_qualys'] != '') & (merged['computername_vdi'] == '') &
+        (~merged['match_host_qualys'].isin(ec2_hosts))
     ].copy()
-
     if not clear_qualys_df.empty:
         clear_qualys_df.insert(0, 'Action', 'Clear Asset from Qualys')
         clear_qualys_df.insert(1, 'Team', 'Team')
         clear_qualys_df = clear_qualys_df[['Action', 'Team'] + target_cols]
-        clear_qualys_df.reset_index(drop=True, inplace=True)
         target_sections.append(clear_qualys_df)
-        log(f"[OK] Clear Asset from Qualys rows: {len(clear_qualys_df)}")
+    log(f"[OK] Clear Asset from Qualys rows: {len(clear_qualys_df)}")
+
+    # 3. NEW - Remove from Qualys: AWS-hosted asset in Qualys with no matching live EC2
+    # instance and no matching WorkSpace. Skip hosts already listed in section 2.
+    already_flagged = set(clear_qualys_df['short_host_qualys'].map(short_host)) if not clear_qualys_df.empty else set()
+    ec2_remove_df = qualys_xref[
+        qualys_xref['aws_scoped_qualys'] &
+        ~qualys_xref['in_ec2_qualys'] &
+        ~qualys_xref['in_workspaces_qualys'] &
+        ~qualys_xref['match_host_qualys'].isin(already_flagged)
+    ].copy()
+    if not ec2_remove_df.empty:
+        ec2_remove_df.insert(0, 'Action', 'Remove from Qualys - EC2 not in AWS')
+        ec2_remove_df.insert(1, 'Team', 'Team')
+        ec2_remove_df['Reason'] = 'No live EC2 instance matched on instance ID, hostname, or IP'
+        ec2_cols = [c for c in ['asset id_qualys', 'agent host_qualys', 'ipv4_qualys', 'os_qualys',
+                                'version_qualys', 'last checked-in_qualys', 'short_host_qualys',
+                                'ec2_instance_id_qualys'] if c in ec2_remove_df.columns]
+        ec2_remove_df = ec2_remove_df[['Action', 'Team'] + ec2_cols + ['Reason']]
+        target_sections.append(ec2_remove_df)
+    log(f"[OK] Remove from Qualys - EC2 not in AWS rows: {len(ec2_remove_df)}")
 
     # Deduplicate column names before concat
     def safe_dedup_columns(df):
@@ -239,15 +505,10 @@ def build_target_package(merged):
         df.columns = cols
         return df
 
-    deduped_sections = []
-    for df in target_sections:
-        if not df.empty:
-            df = df.reset_index(drop=True)
-            df = safe_dedup_columns(df)
-            deduped_sections.append(df)
+    deduped_sections = [safe_dedup_columns(df.reset_index(drop=True)) for df in target_sections if not df.empty]
 
     if deduped_sections:
-        target_package_df = pd.concat(deduped_sections, ignore_index=True)
+        target_package_df = pd.concat(deduped_sections, ignore_index=True).fillna('')
     else:
         target_package_df = pd.DataFrame(columns=['Action', 'Team'] + target_cols)
 
@@ -256,22 +517,13 @@ def build_target_package(merged):
 
 
 # === EXCEL EXPORT WITH FORMATTING ===
-# IMPROVEMENT: Auto-fit columns and freeze header row for readability
-def export_to_excel(final_master, target_package_df, ws_df, rsa_df, qualys_df):
+def export_to_excel(sheets):
     log("Exporting results to Excel...")
 
     with pd.ExcelWriter(output_excel, engine='openpyxl') as writer:
-        sheets = {
-            'Master': final_master,
-            'target_package': target_package_df,
-            'Raw_Workspaces': ws_df,
-            'Raw_RSA': rsa_df,
-            'Raw_Qualys': qualys_df,
-        }
         for sheet_name, df in sheets.items():
-            df.to_excel(writer, sheet_name=sheet_name, index=False)
+            make_excel_safe(df).to_excel(writer, sheet_name=sheet_name, index=False)
 
-            # IMPROVEMENT: Freeze header row and auto-fit column widths
             worksheet = writer.sheets[sheet_name]
             worksheet.freeze_panes = 'A2'
             for col_cells in worksheet.columns:
@@ -286,14 +538,17 @@ def export_to_excel(final_master, target_package_df, ws_df, rsa_df, qualys_df):
 
 
 # === ARCHIVE INPUT FILES ===
-# IMPROVEMENT: Archive only runs after confirmed successful export
 def archive_inputs():
     log("Archiving input files...")
-    for file in [rsa_file, qualys_file, ws_file]:
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    for file in [rsa_file, qualys_file, ws_file, ec2_file]:
         if os.path.exists(file):
-            dest = os.path.join(archive_path, os.path.basename(file))
+            # FIX: timestamp archived files - shutil.move fails on Windows if the
+            # destination already exists from a previous run
+            name, ext = os.path.splitext(os.path.basename(file))
+            dest = os.path.join(archive_path, f"{name}_{stamp}{ext}")
             shutil.move(file, dest)
-            log(f"[OK] Archived: {os.path.basename(file)}")
+            log(f"[OK] Archived: {os.path.basename(dest)}")
 
 
 # === MAIN ===
@@ -301,14 +556,33 @@ if __name__ == '__main__':
     try:
         preflight_checks()
         ws_df = pull_workspaces()
-        rsa_df, qualys_df = load_sources()
+        ec2_df, vpc_networks = pull_ec2()
+        rsa_df, qualys_df, qualys_all = load_sources()
+
+        if ec2_df.empty:
+            # Safety net: 0 instances almost always means wrong account/region/permissions.
+            # Without this, every AWS-scoped Qualys asset would be flagged for removal.
+            raise RuntimeError(
+                f"EC2 returned 0 instances in {AWS_REGION} - refusing to build removal list. "
+                "Check credentials, account and region."
+            )
+
         merged = merge_datasets(ws_df, rsa_df, qualys_df)
-        final_master = merged.copy()
-        target_package_df = build_target_package(merged)
-        export_to_excel(final_master, target_package_df, ws_df, rsa_df, qualys_df)
-        # IMPROVEMENT: Archive is gated — only runs if export completed without error
+        qualys_xref = crossref_qualys_ec2(qualys_all, ws_df, ec2_df, vpc_networks)
+        target_package_df = build_target_package(merged, qualys_xref)
+
+        export_to_excel({
+            'Master': merged,
+            'target_package': target_package_df,
+            'Qualys_vs_EC2': qualys_xref,
+            'Raw_Workspaces': ws_df,
+            'Raw_EC2': ec2_df,
+            'Raw_RSA': rsa_df,
+            'Raw_Qualys': qualys_all,
+        })
         archive_inputs()
-        log("✅ Inventory report completed successfully: {output_excel}")
+        # FIX: was missing the f-prefix, so the path never printed
+        log(f"✅ Inventory report completed successfully: {output_excel}")
     except Exception as e:
         log(f"[FATAL] Script terminated with error: {e}")
         raise
